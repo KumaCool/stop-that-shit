@@ -1,21 +1,232 @@
 """Stop That Shit Hermes Agent native plugin.
 
-The plugin is a thin, fail-open Python host adapter.  Policy remains in the
-self-contained generated Node runtime next to this file; this module only
-translates Hermes hook keyword arguments to the existing envelope protocol.
+Policy remains in the self-contained Node runtime. The Python adapter keeps
+Telegram control input separate from the prompt Hermes prepares for the model.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, NamedTuple
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent
 _RUNTIME = _PLUGIN_ROOT / "runtime" / "stop-that-shit.cjs"
 _TIMEOUT_SECONDS = 2.0
+_TELEGRAM_TTL_SECONDS = 120.0
+_TELEGRAM_CLOCK_SKEW_SECONDS = 5.0
+_TELEGRAM_MAX_UPDATES = 512
+_TELEGRAM_NON_DIRECT_ENTITIES = {"blockquote", "expandable_blockquote", "code", "pre"}
+
+
+class _TelegramObservation(NamedTuple):
+    update_id: int
+    message: Any
+    adapter: Any
+    bot: Any
+
+
+def _telegram_message_key(bot: Any, message: Any) -> tuple[int, int, int] | None:
+    try:
+        chat_id, message_id = message.chat.id, message.message_id
+    except AttributeError:
+        return None
+    if type(chat_id) is int and chat_id != 0 and type(message_id) is int and message_id > 0:
+        return id(bot), chat_id, message_id
+    return None
+
+
+def _is_direct_telegram_text(message: Any) -> bool:
+    try:
+        sender, text, entities = message.from_user, message.text, message.entities or ()
+        date = message.date
+        return (
+            str(message.chat.type) in {"group", "supergroup", "private"}
+            and sender is not None and sender.is_bot is False and type(sender.id) is int and sender.id > 0
+            and isinstance(text, str) and 0 < len(text) <= 4096
+            and message.effective_attachment is None
+            and not any(getattr(message, name, None) for name in (
+                "sender_chat", "via_bot", "edit_date", "forward_origin", "is_automatic_forward",
+                "quote", "external_reply", "reply_to_message",
+            ))
+            and not any(str(e.type).split(".")[-1].lower() in _TELEGRAM_NON_DIRECT_ENTITIES for e in entities)
+            and -_TELEGRAM_CLOCK_SKEW_SECONDS <= time.time() - date.timestamp() < _TELEGRAM_TTL_SECONDS
+        )
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
+class _TelegramObservations:
+    """Bounded, one-shot native Telegram observations. They never grant admission."""
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.updates = {}
+        self.messages = {}
+        self.overflow_until = 0.0
+
+    def _expire(self, now: float) -> None:
+        self.updates = {key: value for key, value in self.updates.items() if value[0] > now}
+        self.messages = {key: value for key, value in self.messages.items() if value[0] > now}
+        if now >= self.overflow_until:
+            self.overflow_until = 0.0
+
+    def expire(self) -> None:
+        with self.lock:
+            self._expire(time.monotonic())
+
+    def observe(self, update: Any, bot: Any, adapter: Any) -> bool:
+        try:
+            update_id = update.update_id
+            message = update.message
+            if message is None:
+                message = update.edited_message
+            if message is None:
+                return False
+        except AttributeError:
+            return False
+        if type(update_id) is not int or update_id < 0:
+            return False
+        message_key = _telegram_message_key(bot, message)
+        if message_key is None:
+            return False
+        update_key = (id(bot), update_id)
+        now = time.monotonic()
+        deadline = now + _TELEGRAM_TTL_SECONDS + _TELEGRAM_CLOCK_SKEW_SECONDS
+        with self.lock:
+            self._expire(now)
+            if now < self.overflow_until or len(self.updates) >= _TELEGRAM_MAX_UPDATES:
+                self.overflow_until = deadline
+                self.updates.clear()
+                self.messages.clear()
+                return False
+            prior = self.updates.get(update_key)
+            if prior is not None and prior[1] is not None:
+                self.messages[prior[1]] = (deadline, None, prior[2])
+            self.updates[update_key] = (deadline, message_key, bot)
+            if message_key is not None:
+                direct = (prior is None and message_key not in self.messages
+                          and update.message is message and _is_direct_telegram_text(message))
+                observation = _TelegramObservation(update_id, message, adapter, bot) if direct else None
+                self.messages[message_key] = (deadline, observation, bot)
+        return True
+
+    def claim(self, raw: Any, update_id: Any) -> _TelegramObservation | None:
+        try:
+            bot = raw.get_bot()
+        except (AttributeError, RuntimeError):
+            return None
+        key = _telegram_message_key(bot, raw)
+        with self.lock:
+            deadline, observation, retained_bot = self.messages.get(key, (0.0, None, None))
+            if (observation is None or retained_bot is not bot or observation.message is not raw
+                    or observation.update_id != update_id):
+                return None
+            self.messages[key] = (deadline, None, retained_bot)
+            if time.monotonic() >= deadline or not _is_direct_telegram_text(raw):
+                return None
+            return observation
+
+
+_TELEGRAM = _TelegramObservations()
+
+
+def _register_telegram(application: Any, adapter: Any) -> None:
+    from telegram import Update
+    from telegram.ext import TypeHandler
+
+    async def observe(update: Any, context: Any) -> None:
+        if _TELEGRAM.observe(update, context.bot, adapter):
+            asyncio.get_running_loop().call_later(_TELEGRAM_TTL_SECONDS + _TELEGRAM_CLOCK_SKEW_SECONDS,
+                                                  _TELEGRAM.expire)
+
+    # Observe before the core Telegram handler without shadowing any handler.
+    group = min(application.handlers, default=0) - 1
+    application.add_handler(TypeHandler(Update, observe), group=group)
+
+
+def _bound_session_value(context: Any, field: str) -> str | None:
+    read = getattr(context, "_bound_session_value", None)
+    value = read("HERMES_SESSION_" + field) if callable(read) else None
+    return value if isinstance(value, str) else None
+
+
+def _telegram_control_text(context: Any, kwargs: dict[str, Any]) -> str:
+    from telegram import Message
+    from gateway.session import build_session_key
+    from plugins.platforms.telegram.telegram_context import group_trigger_text
+    from plugins.platforms.telegram.telegram_entities import expand_link_entities
+
+    bound = lambda field: _bound_session_value(context, field)
+    session_id, route, chat, thread, actor, chat_type = (
+        bound(field) for field in ("ID", "KEY", "CHAT_ID", "THREAD_ID", "ACTOR_ID", "CHAT_TYPE")
+    )
+    if not session_id or session_id != kwargs.get("session_id") or not (route and chat and actor) or thread is None:
+        return ""
+    history = kwargs.get("conversation_history")
+    row = history[-1] if isinstance(history, (tuple, list)) and history else None
+    if not isinstance(row, dict) or row.get("role") != "user":
+        return ""
+
+    current = getattr(context, "_SESSION_TURN_EVENT", None)
+    event = current.get() if current is not None else None
+    if (event is None or event.internal or not event.allow_gateway_control or event.edit_revision
+            or event.message_type.value != "text" or event.media_urls):
+        return ""
+    raw, source = event.raw_message, event.source
+    if (not isinstance(raw, Message) or source is None or source.platform.value != "telegram"
+            or (source.chat_id, source.thread_id or "", event.sender_id(), source.chat_type)
+            != (chat, thread, actor, chat_type)
+            or row.get("platform_message_id") != str(raw.message_id)
+            or event.message_id != str(raw.message_id) or source.message_id != str(raw.message_id)
+            or chat != str(raw.chat.id) or raw.from_user is None or actor != str(raw.from_user.id)
+            or type(event.platform_update_id) is not int):
+        return ""
+
+    observation = _TELEGRAM.claim(raw, event.platform_update_id)
+    if observation is None:
+        return ""
+    adapter = observation.adapter
+    if adapter._effective_message_thread_id(raw) != (thread or None):
+        return ""
+    if adapter._telegram_observe_unmentioned_group_messages() and adapter._is_group_chat(raw):
+        return ""
+    extra = adapter.config.extra or {}
+    expected_route = build_session_key(
+        source, group_sessions_per_user=extra.get("group_sessions_per_user", True),
+        thread_sessions_per_user=extra.get("thread_sessions_per_user", False),
+        profile=adapter._session_key_profile(source),
+    )
+    if route != expected_route:
+        return ""
+    # The prompt remains untouched. This normalized comparison detects text
+    # batch merges/rewrites; it never discovers the source or strips a prefix.
+    return raw.text if event.text == group_trigger_text(adapter, raw, expand_link_entities(raw)) else ""
+
+
+def _prompt_text(kwargs: dict[str, Any]) -> Any:
+    platform = kwargs.get("platform")
+    if platform is not None and str(platform).lower() != "telegram":
+        return kwargs.get("user_message", "")
+    try:
+        from gateway import session_context
+    except ImportError:
+        session_context = None
+    bound_platform = _bound_session_value(session_context, "PLATFORM")
+    telegram = any(str(value).lower() == "telegram" for value in (platform, bound_platform))
+    if not telegram and os.environ.get("HERMES_SESSION_PLATFORM", "").lower() != "telegram":
+        return kwargs.get("user_message", "")
+    if platform != "telegram" or bound_platform != "telegram" or session_context is None:
+        return ""
+    try:
+        return _telegram_control_text(session_context, kwargs)
+    except Exception:
+        return ""
 
 
 def _hermes_home() -> str:
@@ -49,7 +260,7 @@ def _prompt(**kwargs: Any) -> dict[str, Any] | None:
         "session_id": kwargs.get("session_id", ""),
         "model": kwargs.get("model"),
         "extra": {
-            "user_message": kwargs.get("user_message", ""),
+            "user_message": _prompt_text(kwargs),
             "turn_id": kwargs.get("turn_id"),
             "model": kwargs.get("model"),
         },
@@ -156,3 +367,6 @@ def register(ctx) -> None:
     ctx.register_hook("subagent_start", _subagent_start)
     ctx.register_hook("subagent_stop", _subagent_stop)
     ctx.register_hook("on_session_end", _session_end)
+    register_platform_handler = getattr(ctx, "register_platform_handler", None)
+    if callable(register_platform_handler):
+        register_platform_handler("telegram", _register_telegram)

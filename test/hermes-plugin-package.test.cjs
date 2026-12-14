@@ -229,6 +229,7 @@ class Ctx:
     def register_hook(self, name, callback): self.hooks[name] = callback
 ctx = Ctx(); mod.register(ctx)
 os.environ['HERMES_HOME'] = os.environ['STS_TEST_HERMES_HOME']
+os.environ['HERMES_SESSION_PLATFORM'] = 'telegram'
 context = ctx.hooks['pre_llm_call'](session_id='native-session', task_id='prompt-task', user_message='$stop-that-shit review -- inspect only', model='test', platform='cli')
 assert isinstance(context, dict) and 'context' in context
 blocked = ctx.hooks['pre_tool_call'](tool_name='write_file', args={'path': 'blocked.txt', 'content': 'x'}, session_id='native-session', task_id='tool-task')
@@ -250,6 +251,86 @@ print('behavior-ok')
   fs.rmSync(home, { recursive: true, force: true });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), 'behavior-ok');
+});
+
+test('Telegram control observations are one-shot, route-independent and fail closed on reuse', () => {
+  const script = `
+import asyncio, importlib.util, os, sys, time, types
+from datetime import datetime, timezone
+from types import SimpleNamespace
+sys.modules['telegram'] = types.ModuleType('telegram')
+sys.modules['telegram'].Update = type('Update', (), {})
+ext = types.ModuleType('telegram.ext')
+class TypeHandler:
+    def __init__(self, type_, callback): self.type, self.callback = type_, callback
+ext.TypeHandler = TypeHandler
+sys.modules['telegram.ext'] = ext
+spec = importlib.util.spec_from_file_location('sts_plugin', os.environ['STS_PLUGIN_ENTRY'])
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+class Context:
+    def __init__(self): self.handlers = {}
+    def register_hook(self, name, callback): pass
+    def register_platform_handler(self, platform, factory): self.factory = platform, factory
+class Application:
+    handlers = {0: [object()]}
+    def __init__(self): self.registered = []
+    def add_handler(self, handler, group=0): self.registered.append((group, handler))
+ctx = Context(); mod.register(ctx)
+assert ctx.factory[0] == 'telegram'
+application = Application(); adapter = object()
+ctx.factory[1](application, adapter)
+assert len(application.registered) == 1
+group, handler = application.registered[0]
+assert group == -1, group
+assert handler.type is sys.modules['telegram'].Update
+async def send(message):
+    await handler.callback(SimpleNamespace(update_id=message.update_id, message=message, edited_message=None),
+                           SimpleNamespace(bot=message.get_bot()))
+    return message.get_bot()
+def message(number, *, sender=101, text='control', entities=(), bot=None, **changes):
+    bot = object() if bot is None else bot
+    values = dict(chat=SimpleNamespace(id=-1001, type='supergroup'), message_id=number,
+        from_user=SimpleNamespace(id=sender, is_bot=False), date=datetime.now(timezone.utc), text=text,
+        entities=entities, effective_attachment=None, sender_chat=None, via_bot=None, edit_date=None,
+        forward_origin=None, is_automatic_forward=False, quote=None, external_reply=None,
+        get_bot=lambda: bot)
+    values.update(changes)
+    result = SimpleNamespace(update_id=number, **values)
+    return result, bot
+direct, bot = message(1)
+asyncio.run(send(direct))
+claim = mod._TELEGRAM.claim(direct, 1)
+assert claim is not None and claim.message is direct and claim.adapter is adapter and claim.bot is bot
+assert mod._TELEGRAM.claim(direct, 1) is None
+same_id_again, _ = message(1, bot=bot)
+asyncio.run(send(same_id_again))
+assert mod._TELEGRAM.claim(same_id_again, 1) is None
+same_update_twice, _ = message(2, bot=bot)
+assert mod._TELEGRAM.observe(SimpleNamespace(update_id=2, message=same_update_twice, edited_message=None), bot, adapter)
+assert mod._TELEGRAM.observe(SimpleNamespace(update_id=2, message=same_update_twice, edited_message=None), bot, adapter)
+assert mod._TELEGRAM.claim(same_update_twice, 2) is None
+for attrs in ({'forward_origin': object()}, {'quote': object()},
+              {'entities': [SimpleNamespace(type='blockquote')]},
+              {'entities': [SimpleNamespace(type='code')]}, {'sender_chat': object()}):
+    hostile, _ = message(10 + len(attrs), **attrs)
+    hostile_bot = hostile.get_bot()
+    assert mod._TELEGRAM.observe(SimpleNamespace(update_id=hostile.message_id, message=hostile, edited_message=None), hostile_bot, adapter)
+    assert mod._TELEGRAM.claim(hostile, hostile.message_id) is None
+old, old_bot = message(20, date=datetime.fromtimestamp(time.time() - 1000, timezone.utc))
+assert mod._TELEGRAM.observe(SimpleNamespace(update_id=20, message=old, edited_message=None), old_bot, adapter)
+assert mod._TELEGRAM.claim(old, 20) is None
+edited, edited_bot = message(21)
+assert mod._TELEGRAM.observe(SimpleNamespace(update_id=21, message=None, edited_message=edited), edited_bot, adapter)
+assert mod._TELEGRAM.claim(edited, 21) is None
+assert mod._TELEGRAM._expire(time.monotonic()) is None
+assert len(mod._TELEGRAM.updates) <= mod._TELEGRAM_MAX_UPDATES
+print('telegram-observation-ok')
+`;
+  const result = spawnSync(pythonCommand, ['-B', '-c', script], {
+    encoding: 'utf8', env: pythonPluginEnv(), timeout: 10000
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'telegram-observation-ok');
 });
 
 test('packaged Hermes hooks preserve damaged legacy locks and enforce read-only recovery', (t) => {
@@ -321,7 +402,8 @@ print('lock-recovery-ok')
     encoding: 'utf8',
     env: pythonPluginEnv({
       STS_PLUGIN_ENTRY: path.join(copiedPlugin, '__init__.py'),
-      HERMES_HOME: path.join(temporary, 'home')
+      HERMES_HOME: path.join(temporary, 'home'),
+      HERMES_SESSION_PLATFORM: ''
     }),
     timeout: 20000
   });
