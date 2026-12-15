@@ -157,6 +157,7 @@ def _bound_session_value(context: Any, field: str) -> str | None:
 
 
 def _telegram_control_text(context: Any, kwargs: dict[str, Any]) -> str:
+    from dataclasses import replace
     from telegram import Message
     from gateway.session import build_session_key
     from plugins.platforms.telegram.telegram_context import group_trigger_text
@@ -194,7 +195,11 @@ def _telegram_control_text(context: Any, kwargs: dict[str, Any]) -> str:
     adapter = observation.adapter
     if adapter._effective_message_thread_id(raw) != (thread or None):
         return ""
-    if adapter._telegram_observe_unmentioned_group_messages() and adapter._is_group_chat(raw):
+    observed_group = (
+        adapter._telegram_observe_unmentioned_group_messages() and adapter._is_group_chat(raw)
+        and chat in adapter._telegram_observe_allowed_chats()
+    )
+    if observed_group and (not source.shared_session or source.user_id is not None):
         return ""
     extra = adapter.config.extra or {}
     expected_route = build_session_key(
@@ -206,7 +211,15 @@ def _telegram_control_text(context: Any, kwargs: dict[str, Any]) -> str:
         return ""
     # The prompt remains untouched. This normalized comparison detects text
     # batch merges/rewrites; it never discovers the source or strips a prefix.
-    return raw.text if event.text == group_trigger_text(adapter, raw, expand_link_entities(raw)) else ""
+    expected_text = group_trigger_text(adapter, raw, expand_link_entities(raw))
+    if observed_group:
+        # Reproduce the host's attribution for comparison only, using the already
+        # matched SDK sender. Never extract a directive from attributed text.
+        native_source = replace(source, user_id=actor, user_name=raw.from_user.full_name)
+        expected_text = adapter._telegram_group_observe_attributed_text(
+            replace(event, source=native_source, text=expected_text)
+        )
+    return raw.text if event.text == expected_text else ""
 
 
 def _prompt_text(kwargs: dict[str, Any]) -> Any:
